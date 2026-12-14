@@ -183,6 +183,123 @@ shows up alongside the other scores instead of aborting the experiment.
 An experiment is a full evaluation run combining a dataset, task, and evaluators.
 Results are stored in `RanExperiment`.
 
+A task may take a second argument, `task(example, context)`, to receive an `ExperimentTaskContext`
+with the example index, the repetition and the run key. Tasks that take only the example keep working.
+
+## Multi-turn evaluations
+
+A multi-turn example is one or more conversations with the agent. `create_conversation_task` runs
+them, so a suite doesn't write its own loop, and returns a `Transcript` that the executor grades
+turn by turn. This follows the same contract and rules as Kibana's `@kbn/evals`, so a transcript
+is graded and named the same way whichever client ran it.
+
+```python
+from elastic_evals.evaluators import create_criteria_evaluator, create_latency_evaluator, with_scope
+from elastic_evals.integrations.agent_builder import AgentBuilderClient
+from elastic_evals.multi_turn import AgentBuilderTarget, ConversationHooks, create_conversation_task
+from elastic_evals.types import EvaluationDataset, Example
+
+dataset = EvaluationDataset(
+    name="memory: sessions then a question",
+    description="Earlier sessions followed by a final question",
+    examples=[
+        Example(
+            input={
+                "conversations": [
+                    {"id": "session-1", "turns": [{"id": "s1-t1", "message": "My name is Ana and I work on checkout."}]},
+                    {"id": "question", "turns": [{"id": "q1", "message": "Who works on checkout?"}]},
+                ],
+            },
+            output={
+                "expected": "Ana works on checkout.",
+                "rubrics": ["Uses the name the user gave in the earlier session"],
+                "turns": [{"id": "q1", "expected": "Ana"}],
+            },
+        )
+    ],
+)
+
+agent_builder = AgentBuilderClient(kibana_url=config.kibana_url, api_key=config.kibana_api_key)
+task = create_conversation_task(
+    AgentBuilderTarget(agent_builder, "elastic-ai-agent"),
+    hooks=ConversationHooks(
+        before_example=lambda ctx: load_sessions(ctx.run_key),
+        after_example=lambda ctx: clean_up(ctx.run_key),
+    ),
+)
+criteria = create_criteria_evaluator(...)
+await client.run_experiment(
+    dataset=dataset,
+    task=task,
+    evaluators=[
+        criteria,  # final turn
+        with_scope(criteria, "turn"),  # every turn: "criteria (per turn)"
+        create_latency_evaluator(client=client.get_evaluators_client()),  # summed over every turn
+    ],
+)
+```
+
+**Dataset.** Set `input["turns"]` for one conversation or `input["conversations"]` for several. Turn
+ids must be unique across the example, because scores, expected answers and seeding data are keyed
+by them. `input["turns"][i]["reference_reply"]` is the reply shown as history in fixed-history mode,
+`input["seeding_data"]` (`history_ref`, `turns[]`) is passed to the hooks, `output["expected"]` is the
+answer for the example, `output["turns"]` holds per-turn answers, and `output["rubrics"]` are
+per-example criteria. The models are in `elastic_evals.multi_turn` (`MultiTurnExampleInput`,
+`MultiTurnExampleOutput`, `Transcript`, ...).
+
+**Targets.**
+
+| Target                 | Use for                                                                                                                                                                                                                                       |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentBuilderTarget`   | An Agent Builder agent. Each turn runs through `converse/async` with its own execution id and is never sent twice: a dropped connection or an "already exists" rejection follows the original turn, and a turn past its deadline is aborted. |
+| `ModelConnectorTarget` | A model connector, through `KibanaInferenceClient`. Supports `mode="live"` (the agent's replies are the history) and `mode="fixed_history"` (each turn is answered against the reference replies, so per-turn expected answers stay valid).  |
+| `CustomTarget`         | Any other system, such as an external agent: pass an async `send_turn(request, params, target_conversation_id)`.                                                                                                                              |
+
+**User policies.** `scripted()` (the default) sends the example's messages in order.
+`reactive(next_turn)` picks the next message from what the agent did; it never sees expected answers
+or reference replies, and must return stable turn ids. Confirmations are approved automatically
+(`prompts=PromptPolicy(auto_confirm=False)` turns that off), and a question from the agent is
+answered with the next scripted message, which keeps its turn id.
+
+**Hooks and deadlines.** `before_example` (with `seeding_data`), `before_conversation`, `before_turn`
+(with the turn's `seeding_data.turns` entry) and `after_example` (always runs, with the transcript)
+receive a `HookContext` with the run key; they may be sync or async. `max_turns`, `turn_timeout_s`
+and `example_timeout_s` bound a run. A failure in setup, the agent call, choosing the next message or
+`after_example` is recorded in `transcript.failure` (phase `setup`, `agent_call`, `next_message` or
+`teardown`) with the turns that completed; the task never raises, evaluators still run and the
+failure is stored with the results. Each turn runs in its own root span, so it has its own trace id.
+
+**Scopes and score names.** Each evaluator grades at a scope:
+
+| Scope          | Default for                                    | What it grades                                                                   |
+| -------------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `final_turn`   | Judges                                         | The last reply, with that turn's expected answer (or `output["expected"]`)       |
+| `summed`       | Latency, token and tool-call evaluators        | Every turn, added up into one score                                              |
+| `conversation` | Conversation evaluators such as coherence      | The whole transcript once, with `output["expected"]`                             |
+| `turn`         | Opt in with `with_scope`                       | Every turn (or `with_scope(e, "turn", turns=["q1"])`), combined by average       |
+
+An evaluator declares its default with a `default_scope` attribute (`SimpleEvaluator(...,
+default_scope="summed")`, `KibanaEvaluatorConfig(..., default_scope="summed")`). An evaluator at its
+default scope keeps its name. Changing the scope, combining by the lowest (`combine="min"`) or
+choosing turns gives a derived name, such as `groundedness (per turn)`, `groundedness (per turn,
+lowest)` or `groundedness (turns q1, q3)`, so a changed run is never compared with a baseline graded
+differently. Each `EvaluationRun` keeps one score per example, repetition and evaluator, with the
+per-turn values in `turn_results`. The Kibana score store sends those to the turn-scores stream and
+stores the transcript once per example and repetition; score documents of transcript runs omit
+`task.output`.
+
+Kibana-run evaluators from `kibana_evaluators()` grade the whole transcript in one `_evaluate` call
+per transcript and scope, shared across the evaluators of the call, and Kibana applies the same rules.
+
+**Isolating runs.** Every task and hook gets a run key (`execution_id`, `model`, `example_id`,
+`repetition`). Map it to your own index name or memory scope so concurrent runs, models and
+repetitions don't share state. A suite that can't isolate runs passes `concurrency=1` to
+`run_experiment`.
+
+A run fails its coverage check (`CoverageError`) when a multi-turn example produced no result or no
+score; examples whose transcript records a failure are logged instead. Single-turn runs without a
+score are only logged.
+
 ## Configuration
 
 ### Environment variables

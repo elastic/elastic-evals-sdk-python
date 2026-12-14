@@ -135,3 +135,25 @@ class ConverseResponse(BaseModel):
     structured_output: Any | None = None
     conversation_id: str | None = None
     trace_id: str | None = None
+
+
+ExecutionTerminal = Literal["round_complete", "round_interrupted", "error"]
+ExecutionMode = Literal["local", "task_manager"]
+
+
+class ExecutionError(BaseModel):
+    code: str | None = None
+    message: str
+
+
+class ExecutionStream(BaseModel):
+    """What was read from an execution's event stream.
+
+    `terminal` is the event that ended the turn; it is None when the stream ended without
+    one, such as on a dropped connection. `event_count` lets a follow resume where it stopped.
+    """
+
+    terminal: ExecutionTerminal | None = None
+    error: ExecutionError | None = None
+    conversation_id: str | None = None
+    event_count: int = 0

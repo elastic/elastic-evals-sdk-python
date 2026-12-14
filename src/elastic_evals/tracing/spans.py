@@ -74,6 +74,19 @@ async def with_task_span(
     return await _with_span(name, span_attributes, fn)
 
 
+async def with_turn_span(
+    name: str,
+    attributes: dict[str, Any],
+    fn: Callable[[], Awaitable[Any]],
+) -> tuple[Any, str | None]:
+    """Run one conversation turn in a new root span, so each turn has its own trace id."""
+    span_attributes = {
+        "instrumentationScope.name": TRACER_NAME,
+        **attributes,
+    }
+    return await _with_span(name, span_attributes, fn)
+
+
 async def with_evaluator_span(
     name: str,
     attributes: dict[str, Any],

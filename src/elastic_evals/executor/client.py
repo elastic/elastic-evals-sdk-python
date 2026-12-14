@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import logging
 import socket
 import uuid
@@ -18,10 +19,13 @@ from elastic_evals.api import KibanaDatasetsClient, KibanaEvaluatorsClient, comp
 from elastic_evals.api.scores_client import KibanaScoresClient
 from elastic_evals.config import ElasticEvalsConfig
 from elastic_evals.datasets import InMemoryDatasetStore, KibanaDatasetStore
+from elastic_evals.executor.transcripts import evaluate_transcript, find_uncovered_runs, resolve_evaluator_scope
 from elastic_evals.export import InMemoryScoreStore, KibanaScoreStore
 from elastic_evals.export.ci_metadata import get_buildkite_metadata
 from elastic_evals.export.git_metadata import get_git_metadata
 from elastic_evals.inference import KibanaInferenceClient
+from elastic_evals.multi_turn.models import RunKey, Transcript
+from elastic_evals.multi_turn.rules import to_transcript
 from elastic_evals.tracing import get_current_trace_id, init_tracing, with_evaluator_span, with_task_span
 from elastic_evals.types import (
     DatasetStore,
@@ -30,14 +34,16 @@ from elastic_evals.types import (
     EvaluationRun,
     Evaluator,
     EvaluatorParams,
-    Example,
     ExampleResult,
     ExampleWithId,
+    ExperimentTaskContext,
     RanExperiment,
     RunContext,
     RunData,
     ScoreStore,
     TaskOutput,
+    TranscriptEvaluation,
+    TurnEvaluationResult,
     check_kind,
 )
 from elastic_evals.utils.logging import (
@@ -52,7 +58,8 @@ from elastic_evals.utils.logging import (
     log_task_execution,
 )
 
-ExperimentTask = Callable[[Example], Awaitable[TaskOutput]]
+ExperimentTask = Callable[..., Awaitable[TaskOutput]]
+"""`task(example)`, or `task(example, context)` to receive the `ExperimentTaskContext` with the run key."""
 
 
 class ElasticEvalsClient:
@@ -174,18 +181,34 @@ class ElasticEvalsClient:
 
         log_experiment_start(self._logger, self.config.run_id, dataset.name, len(evaluators), run_concurrency)
 
+        task_accepts_context = _accepts_context(task)
+        task_model = str((self.config.model or {}).get("id") or "unknown")
+
         async def run_example(example: ExampleWithId, example_index: int, repetition: int) -> None:
             async with semaphore:
                 run_key = f"{example_index}-{repetition}-{uuid.uuid4()}"
                 log_task_execution(self._logger, dataset_id, example_index, repetition)
+                task_context = ExperimentTaskContext(
+                    example_index=example_index,
+                    repetition=repetition,
+                    run_key=RunKey(
+                        execution_id=self.config.run_id,
+                        model=task_model,
+                        example_id=example.id,
+                        repetition=repetition,
+                    ),
+                )
 
                 async def task_runner() -> TaskOutput:
+                    if task_accepts_context:
+                        return await task(example, task_context)
                     return await task(example)
 
                 task_output, task_trace_id = await with_task_span("task", {}, task_runner)
 
                 if isinstance(task_output, dict):
                     task_trace_id = task_output.pop("_interaction_trace_id", task_trace_id)
+                transcript = to_transcript(task_output)
 
                 runs[run_key] = RunData(
                     example_index=example_index,
@@ -193,7 +216,7 @@ class ElasticEvalsClient:
                     input=example.input,
                     expected=example.output,
                     metadata=example.metadata or {},
-                    output=task_output,
+                    output=transcript if transcript is not None else task_output,
                     trace_id=task_trace_id,
                 )
 
@@ -211,16 +234,28 @@ class ElasticEvalsClient:
                 for evaluator in evaluators:
                     log_evaluator_start(self._logger, evaluator.name, example_index, repetition)
 
-                    try:
-                        result, eval_trace_id = await with_evaluator_span(
-                            evaluator.name, {}, functools.partial(evaluator.evaluate, params)
+                    score_name = evaluator.name
+                    turn_results: list[TurnEvaluationResult] | None = None
+                    if transcript is not None:
+                        score_name, result, eval_trace_id, turn_results = await self._evaluate_transcript(
+                            evaluator=evaluator,
+                            example=example,
+                            transcript=transcript,
+                            example_index=example_index,
+                            repetition=repetition,
+                            evaluation_scope=params._evaluation_scope,
                         )
-                    except Exception as exc:
-                        log_evaluator_error(self._logger, evaluator.name, example_index, repetition, exc)
-                        result = EvaluationResult(score=None, label="error", explanation=f"{type(exc).__name__}: {exc}")
-                        eval_trace_id = None
+                    else:
+                        try:
+                            result, eval_trace_id = await with_evaluator_span(
+                                evaluator.name, {}, functools.partial(evaluator.evaluate, params)
+                            )
+                        except Exception as exc:
+                            log_evaluator_error(self._logger, evaluator.name, example_index, repetition, exc)
+                            result = _error_result(exc)
+                            eval_trace_id = None
                     evaluation_run = EvaluationRun(
-                        name=evaluator.name,
+                        name=score_name,
                         result=result,
                         example_index=example_index,
                         repetition_index=repetition,
@@ -229,6 +264,7 @@ class ElasticEvalsClient:
                         example_id=example.id,
                         kind=evaluator.kind,
                         direction=result.direction or getattr(evaluator, "direction", None),
+                        turn_results=turn_results,
                     )
                     evaluation_runs.append(evaluation_run)
                     example_evaluation_runs.append(evaluation_run)
@@ -251,6 +287,13 @@ class ElasticEvalsClient:
                 jobs.append(run_example(example, example_index, rep))
 
         await asyncio.gather(*jobs)
+        if evaluators:
+            self._check_coverage(
+                experiment_name or dataset.name,
+                runs=runs,
+                evaluation_runs=evaluation_runs,
+                expected_run_count=len(examples) * repetitions,
+            )
         log_experiment_complete(self._logger, experiment_id)
         if self._log_kibana_results_url:
             log_results_url(self._logger, self.config.kibana_url, self.config.run_id)
@@ -275,3 +318,105 @@ class ElasticEvalsClient:
 
     async def get_ran_experiments(self) -> list[RanExperiment]:
         return self._experiments
+
+    async def _evaluate_transcript(
+        self,
+        *,
+        evaluator: Evaluator,
+        example: ExampleWithId,
+        transcript: Transcript,
+        example_index: int,
+        repetition: int,
+        evaluation_scope: object,
+    ) -> tuple[str, EvaluationResult, str | None, list[TurnEvaluationResult] | None]:
+        """Grade a transcript at the evaluator's scope; returns the score name, result, trace id and turn results."""
+        first_trace_id: str | None = None
+
+        async def run_evaluate(turn_params: EvaluatorParams) -> EvaluationResult:
+            nonlocal first_trace_id
+            try:
+                turn_result, trace_id = await with_evaluator_span(
+                    evaluator.name, {}, functools.partial(evaluator.evaluate, turn_params)
+                )
+            except Exception as exc:
+                log_evaluator_error(self._logger, evaluator.name, example_index, repetition, exc)
+                return _error_result(exc)
+            first_trace_id = first_trace_id or trace_id
+            return turn_result
+
+        async def run_in_span(
+            fn: Callable[[], Awaitable[TranscriptEvaluation]],
+        ) -> TranscriptEvaluation:
+            nonlocal first_trace_id
+            evaluation, trace_id = await with_evaluator_span(evaluator.name, {}, fn)
+            first_trace_id = first_trace_id or trace_id
+            return evaluation
+
+        try:
+            scoped = await evaluate_transcript(
+                evaluator=evaluator,
+                example=example,
+                transcript=transcript,
+                run_evaluate=run_evaluate,
+                run_in_span=run_in_span,
+                evaluation_scope=evaluation_scope,
+            )
+        except Exception as exc:
+            log_evaluator_error(self._logger, evaluator.name, example_index, repetition, exc)
+            _, score_name = resolve_evaluator_scope(evaluator)
+            return score_name, _error_result(exc), first_trace_id, None
+        return scoped.name, scoped.result, first_trace_id, scoped.turn_results
+
+    def _check_coverage(
+        self,
+        experiment_name: str,
+        *,
+        runs: dict[str, RunData],
+        evaluation_runs: list[EvaluationRun],
+        expected_run_count: int,
+    ) -> None:
+        report = find_uncovered_runs(runs=runs, evaluation_runs=evaluation_runs, expected_run_count=expected_run_count)
+        single_turn_gaps = [gap.label for gap in report.missing_scores if not gap.multi_turn]
+        multi_turn_gaps = [gap.label for gap in report.missing_scores if gap.multi_turn]
+        if single_turn_gaps:
+            self._logger.warning(
+                'Experiment "%s": %d run(s) got no score from any evaluator: %s',
+                experiment_name,
+                len(single_turn_gaps),
+                ", ".join(single_turn_gaps),
+            )
+        if report.failed_transcripts:
+            self._logger.warning(
+                'Experiment "%s": %d multi-turn run(s) recorded a failure: %s',
+                experiment_name,
+                len(report.failed_transcripts),
+                ", ".join(report.failed_transcripts),
+            )
+        if multi_turn_gaps:
+            raise CoverageError(
+                f'Coverage check failed for experiment "{experiment_name}": {len(multi_turn_gaps)} run(s) '
+                f"produced no result or no score: {', '.join(multi_turn_gaps)}"
+            )
+
+
+class CoverageError(RuntimeError):
+    """Raised when a multi-turn run produced no result or no score and recorded no failure."""
+
+
+def _error_result(exc: BaseException) -> EvaluationResult:
+    return EvaluationResult(score=None, label="error", explanation=f"{type(exc).__name__}: {exc}")
+
+
+def _accepts_context(task: Callable[..., Any]) -> bool:
+    """Whether a task takes a second `context` argument, so `task(example)` tasks keep working."""
+    try:
+        signature = inspect.signature(task)
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+    return positional >= 2

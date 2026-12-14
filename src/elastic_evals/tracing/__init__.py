@@ -10,6 +10,7 @@ from .spans import (
     propagated_headers,
     with_evaluator_span,
     with_task_span,
+    with_turn_span,
 )
 
 __all__ = [
@@ -19,4 +20,5 @@ __all__ = [
     "propagated_headers",
     "with_evaluator_span",
     "with_task_span",
+    "with_turn_span",
 ]

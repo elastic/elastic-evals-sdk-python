@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 from elastic_evals.api.constants import MAX_EVALUATORS_PER_REQUEST
+from elastic_evals.multi_turn.models import EvaluatorScope, EvaluatorScopeConfig, MultiTurnId, Transcript
 
 EvaluatorKind = Literal["llm", "code"]
 Direction = Literal["maximize", "minimize", "neutral"]
@@ -84,6 +85,30 @@ class EvaluationSubject(BaseModel):
     instrumentation: EvaluationInstrumentation | None = None
 
 
+class MultiTurnEvaluationSubjectTurn(BaseModel):
+    turn_id: MultiTurnId
+    conversation_id: MultiTurnId
+    trace_ids: Annotated[list[str], Field(min_length=1, max_length=20)]
+    # Reference data for this turn, such as its expected answer.
+    reference_data: dict[str, Any] | None = None
+
+
+class MultiTurnEvaluationSubject(BaseModel):
+    """A multi-turn conversation to grade: its turns in order, each with its traces.
+
+    The scope decides which turns each evaluator grades; when omitted, each evaluator grades
+    at its default scope. A turn's own `reference_data.expected` takes precedence over the
+    example's `reference_data` for that turn.
+    """
+
+    mode: Literal["multi-turn"] = "multi-turn"
+    turns: Annotated[list[MultiTurnEvaluationSubjectTurn], Field(min_length=1, max_length=200)]
+    reference_data: dict[str, Any] | None = None
+    scope: EvaluatorScopeConfig | None = None
+    transcript: Transcript | None = None
+    instrumentation: EvaluationInstrumentation | None = None
+
+
 class ValidateEvaluatorConfig(BaseModel):
     name: str
     version: str | None = None
@@ -102,7 +127,7 @@ class ValidateEvaluatorsRequest(BaseModel):
 
 
 class EvaluateRequest(BaseModel):
-    subject: EvaluationSubject
+    subject: EvaluationSubject | MultiTurnEvaluationSubject
     evaluators: Annotated[
         list[EvaluateEvaluatorConfig],
         Field(min_length=1, max_length=MAX_EVALUATORS_PER_REQUEST),
@@ -130,11 +155,33 @@ class EvaluatorError(BaseModel):
     message: str
 
 
+class EvaluateResultScope(BaseModel):
+    """What a multi-turn subject was graded at, and the name its scores are stored under."""
+
+    scope: EvaluatorScope
+    combine: Literal["mean", "min", "sum"] | None = None
+    turn_ids: list[str] | None = None
+    name: str
+
+
+class EvaluateResultTurn(BaseModel):
+    turn_id: str
+    conversation_id: str
+    turn_index: int
+    status: EvaluationResultStatus
+    scores: list[EvaluatorScore] | None = None
+    error: EvaluatorError | None = None
+
+
 class EvaluateResult(BaseModel):
     status: EvaluationResultStatus
     evaluator: EvaluatorIdentity
     scores: list[EvaluatorScore] | None = None
     error: EvaluatorError | None = None
+    # Multi-turn subjects only: the scope graded at, and each graded turn's result when graded
+    # per turn or summed (`scores` then holds the combined values).
+    scope: EvaluateResultScope | None = None
+    turns: list[EvaluateResultTurn] | None = None
 
 
 class EvaluateResponse(BaseModel):
