@@ -128,7 +128,7 @@ async def test_each_evaluator_is_graded_at_its_scope_with_derived_names() -> Non
     assert list(runs) == [
         "judge",
         "judge (per turn)",
-        "judge (turns t1, t3, lowest)",
+        "judge (turns t1 t3, lowest)",
         "judge (conversation)",
         "input_tokens",
         "coherence",
@@ -151,7 +151,7 @@ async def test_each_evaluator_is_graded_at_its_scope_with_derived_names() -> Non
         "4ef7651916cd43dd8448eb211c8031a0",
     ]
 
-    lowest = runs["judge (turns t1, t3, lowest)"]
+    lowest = runs["judge (turns t1 t3, lowest)"]
     assert lowest.result is not None and lowest.result.score == 0.0
     assert lowest.result.metadata is not None
     assert lowest.result.metadata["scope"] == {"scope": "turn", "combine": "min", "turn_ids": ["t1", "t3"]}
@@ -209,6 +209,29 @@ async def test_a_turn_list_missing_from_the_transcript_is_an_error_result() -> N
     errored = runs["other (turns t9)"]
     assert errored.result is not None and errored.result.label == "error"
     assert "Turns not found in the transcript: t9" in (errored.result.explanation or "")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_has_no_final_turn_or_conversation_score() -> None:
+    async def task(example: ExampleWithId) -> Transcript:
+        return _transcript("failed_choosing_next_message")
+
+    judge = ScoringEvaluator("judge")
+    client = ElasticEvalsClient.local(_config())
+    experiment = await client.run_experiment(
+        dataset=_dataset(),
+        task=task,
+        evaluators=[judge, with_scope(judge, "conversation"), with_scope(judge, "turn")],
+    )
+
+    runs = _by_name(experiment.evaluation_runs)
+    for name in ("judge", "judge (conversation)"):
+        result = runs[name].result
+        assert result is not None and result.score is None and result.label == "unavailable"
+        assert result.explanation == "The run failed during next_message before its final turn completed"
+    per_turn = runs["judge (per turn)"]
+    assert per_turn.result is not None and per_turn.result.score == 0.75
+    assert [params.output["id"] for params in judge.params] == ["t1", "t2"]
 
 
 @pytest.mark.asyncio

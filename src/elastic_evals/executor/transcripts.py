@@ -192,7 +192,21 @@ async def evaluate_transcript(
             )
         )
 
+    # A failed run has no final turn or complete conversation to grade.
+    failure = transcript.failure
+    unavailable = EvaluationResult(
+        score=None,
+        label="unavailable",
+        explanation=(
+            f"The run failed during {failure.phase} before its final turn completed"
+            if failure
+            else "The run did not complete its final turn"
+        ),
+    )
+
     if config.scope == "conversation":
+        if not turns:
+            return ScopedEvaluation(name=name, config=config, result=unavailable)
         output = to_conversation_output(transcript)
         result = await run_evaluate(
             EvaluatorParams(
@@ -207,11 +221,7 @@ async def evaluate_transcript(
 
     if config.scope == "final_turn":
         if not turns:
-            return ScopedEvaluation(
-                name=name,
-                config=config,
-                result=EvaluationResult(score=None, label="unavailable", explanation="The transcript has no turns"),
-            )
+            return ScopedEvaluation(name=name, config=config, result=unavailable)
         return ScopedEvaluation(name=name, config=config, result=await evaluate_turn(turns[0], "final_turn"))
 
     semaphore = asyncio.Semaphore(TURN_CONCURRENCY)

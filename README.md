@@ -282,8 +282,10 @@ An evaluator declares its default with a `default_scope` attribute (`SimpleEvalu
 default_scope="summed")`, `KibanaEvaluatorConfig(..., default_scope="summed")`). An evaluator at its
 default scope keeps its name. Changing the scope, combining by the lowest (`combine="min"`) or
 choosing turns gives a derived name, such as `groundedness (per turn)`, `groundedness (per turn,
-lowest)` or `groundedness (turns q1, q3)`, so a changed run is never compared with a baseline graded
-differently. Each `EvaluationRun` keeps one score per example, repetition and evaluator, with the
+lowest)` or `groundedness (turns q1 q3)`, so a changed run is never compared with a baseline graded
+differently. Chosen turn ids are sorted, and long or unusual lists are shortened to a count and hash,
+such as `groundedness (7 turns d8032a23)`. If a run fails before its final turn completes, final-turn
+and conversation scores are unavailable; summed and per-turn scores still cover the turns that ran. Each `EvaluationRun` keeps one score per example, repetition and evaluator, with the
 per-turn values in `turn_results`. The Kibana score store sends those to the turn-scores stream and
 stores the transcript once per example and repetition; score documents of transcript runs omit
 `task.output`.

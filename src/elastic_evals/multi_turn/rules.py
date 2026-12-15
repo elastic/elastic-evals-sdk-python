@@ -11,6 +11,7 @@ clients run, so a transcript is graded and named the same way whichever client r
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias
@@ -29,6 +30,16 @@ from elastic_evals.multi_turn.models import (
 
 DEFAULT_CONVERSATION_ID = "default"
 """Conversation id given to the single conversation of an example that sets `input.turns`."""
+
+MAX_EXAMPLE_TURNS = 200
+"""The most turns a multi-turn example can run in total, the most an evaluation subject accepts."""
+
+MAX_SCORE_NAME_LENGTH = 256
+"""The longest score name the scores stream accepts."""
+
+_MAX_READABLE_TURNS = 5
+_MAX_READABLE_TURNS_LENGTH = 64
+_READABLE_TURN_ID = re.compile(r"[A-Za-z0-9_.:-]+")
 
 DEFAULT_EVALUATOR_SCOPE: EvaluatorScope = "final_turn"
 DEFAULT_TURN_SCORE_COMBINE: TurnScoreCombine = "mean"
@@ -60,20 +71,12 @@ class ResolvedScopeConfig:
         )
 
 
-def is_multi_turn_input(value: Any) -> bool:
-    """Whether an example input uses the multi-turn fields (`turns` or `conversations`)."""
-    if isinstance(value, MultiTurnExampleInput):
-        return value.turns is not None or value.conversations is not None
-    return isinstance(value, Mapping) and (
-        isinstance(value.get("turns"), list) or isinstance(value.get("conversations"), list)
-    )
-
-
 def get_example_conversations(example_input: MultiTurnExampleInput) -> list[MultiTurnDatasetConversation]:
     """Return the conversations of a multi-turn example in order.
 
     `input.turns` becomes one conversation with id `default`. Raises `ValueError` when both or
-    neither field is set, or when a conversation or turn id repeats.
+    neither field is set, when a conversation has no turns, when a conversation or turn id
+    repeats, or when the example has more than `MAX_EXAMPLE_TURNS` turns.
     """
     turns = example_input.turns
     conversations = example_input.conversations
@@ -91,10 +94,16 @@ def get_example_conversations(example_input: MultiTurnExampleInput) -> list[Mult
         if conversation.id in seen_conversation_ids:
             raise ValueError(f'Conversation id "{conversation.id}" is used more than once')
         seen_conversation_ids.add(conversation.id)
+        if not conversation.turns:
+            raise ValueError(f'Conversation "{conversation.id}" has no turns')
         for turn in conversation.turns:
             if turn.id in seen_turn_ids:
                 raise ValueError(f'Turn id "{turn.id}" is used more than once')
             seen_turn_ids.add(turn.id)
+    if len(seen_turn_ids) > MAX_EXAMPLE_TURNS:
+        raise ValueError(
+            f"A multi-turn example has {len(seen_turn_ids)} turns, more than the {MAX_EXAMPLE_TURNS} allowed"
+        )
     return list(resolved)
 
 
@@ -105,7 +114,11 @@ def is_transcript(value: Any) -> bool:
     if not isinstance(value, Mapping):
         return False
     conversations = value.get("conversations")
-    return isinstance(conversations, list) and all(
+    if not isinstance(conversations, list):
+        return False
+    if not conversations and not isinstance(value.get("failure"), Mapping):
+        return False
+    return all(
         isinstance(conversation, Mapping)
         and isinstance(conversation.get("id"), str)
         and isinstance(conversation.get("turns"), list)
@@ -138,22 +151,30 @@ def resolve_scope_config(
     """Resolve what an evaluator grades: the override, else its default scope, else the final turn."""
     scope: EvaluatorScope = (override.scope if override else None) or default_scope or DEFAULT_EVALUATOR_SCOPE
     combine: TurnScoreCombine = (override.combine if override else None) or DEFAULT_TURN_SCORE_COMBINE
-    turn_ids = override.turn_ids if override and scope == "turn" else None
-    return ResolvedScopeConfig(scope=scope, combine=combine, turn_ids=tuple(turn_ids) if turn_ids else None)
+    turn_ids = tuple(sorted(set(override.turn_ids))) if override and override.turn_ids and scope == "turn" else None
+    return ResolvedScopeConfig(scope=scope, combine=combine, turn_ids=turn_ids)
+
+
+def ran_to_completion(transcript: Transcript) -> bool:
+    """Whether the example's last turn completed and nothing failed before teardown."""
+    failure = transcript.failure
+    turns = get_transcript_turns(transcript)
+    return (failure is None or failure.phase == "teardown") and bool(turns) and turns[-1].status == "completed"
 
 
 def select_turns(transcript: Transcript, config: ResolvedScopeConfig) -> list[TranscriptTurn]:
     """Return the turns an evaluator grades.
 
-    The final turn is the last completed turn of the example, or the last turn when none
-    completed. Raises `ValueError` when a chosen turn id is not in the transcript.
+    `final_turn` and `conversation` select nothing when the example didn't run to completion,
+    since there is no final turn or complete conversation to grade. `summed` and `turn` grade
+    the turns that ran. Raises `ValueError` when a chosen turn id is not in the transcript.
     """
     turns = get_transcript_turns(transcript)
     if config.scope == "final_turn":
-        completed = [turn for turn in turns if turn.status == "completed"]
-        final_turn = completed[-1] if completed else (turns[-1] if turns else None)
-        return [final_turn] if final_turn else []
-    if config.scope in ("summed", "conversation") or not config.turn_ids:
+        return turns[-1:] if ran_to_completion(transcript) else []
+    if config.scope == "conversation":
+        return turns if ran_to_completion(transcript) else []
+    if config.scope == "summed" or not config.turn_ids:
         return turns
 
     wanted = set(config.turn_ids)
@@ -201,6 +222,27 @@ def resolve_expected(*, output: Any, scope: EvaluatorScope, turn_id: str | None 
     return turn_expected if has_turn_entry else None
 
 
+def _hash_turn_ids(turn_ids: Sequence[str]) -> str:
+    """djb2 over UTF-8, modulo 2^32, as 8 hex characters."""
+    value = 5381
+    for byte in "\n".join(turn_ids).encode("utf-8"):
+        value = (value * 33 + byte) % 4294967296
+    return f"{value:08x}"
+
+
+def _describe_turns(turn_ids: Sequence[str]) -> str:
+    """Name a chosen list of turns: a few plain ids (`turns q1 q3`), else a count and hash."""
+    readable = (
+        len(turn_ids) <= _MAX_READABLE_TURNS
+        and all(_READABLE_TURN_ID.fullmatch(turn_id) for turn_id in turn_ids)
+        and len(" ".join(turn_ids)) <= _MAX_READABLE_TURNS_LENGTH
+    )
+    if readable:
+        return f"turns {' '.join(turn_ids)}"
+    count = len(turn_ids)
+    return f"{count} turn{'' if count == 1 else 's'} {_hash_turn_ids(turn_ids)}"
+
+
 def derive_score_name(
     *,
     evaluator_name: str,
@@ -211,13 +253,13 @@ def derive_score_name(
 
     An evaluator at its default scope with the average combine rule and every turn keeps its
     name. Anything that changes what the score means is added in parentheses, such as
-    `groundedness (per turn)`, `groundedness (per turn, lowest)` or `groundedness (turns q1, q3)`,
+    `groundedness (per turn)`, `groundedness (per turn, lowest)` or `groundedness (turns q1 q3)`,
     so a changed run is never compared with a baseline under the same name.
     """
     effective_default = default_scope or DEFAULT_EVALUATOR_SCOPE
     parts: list[str] = []
     if config.scope == "turn" and config.turn_ids:
-        parts.append(f"turns {', '.join(config.turn_ids)}")
+        parts.append(_describe_turns(config.turn_ids))
     elif config.scope != effective_default:
         parts.append(_SCOPE_LABELS[config.scope])
     if config.scope == "turn" and config.combine == "min":
@@ -226,8 +268,18 @@ def derive_score_name(
 
 
 def compose_scoped_score_name(*, evaluator_name: str, derived_name: str, score_name: str) -> str:
-    """Score-document name for one score of a scoped evaluator: `<derived>` or `<derived>.<score>`."""
-    return derived_name if score_name == evaluator_name else f"{derived_name}.{score_name}"
+    """Score-document name for one score of a scoped evaluator: `<derived>` or `<derived>.<score>`.
+
+    Raises `ValueError` when the name is longer than the scores stream accepts, so the run fails
+    before its scores are rejected at ingest.
+    """
+    name = derived_name if score_name == evaluator_name else f"{derived_name}.{score_name}"
+    if len(name) > MAX_SCORE_NAME_LENGTH:
+        raise ValueError(
+            f'Score name "{name[:64]}…" is {len(name)} characters, '
+            f"over the {MAX_SCORE_NAME_LENGTH} the scores stream accepts"
+        )
+    return name
 
 
 def _is_score(value: Any) -> bool:
@@ -258,6 +310,8 @@ __all__ = [
     "DEFAULT_CONVERSATION_ID",
     "DEFAULT_EVALUATOR_SCOPE",
     "DEFAULT_TURN_SCORE_COMBINE",
+    "MAX_EXAMPLE_TURNS",
+    "MAX_SCORE_NAME_LENGTH",
     "ResolvedScopeConfig",
     "TurnValueCombine",
     "combine_turn_values",
@@ -265,8 +319,8 @@ __all__ = [
     "derive_score_name",
     "get_example_conversations",
     "get_transcript_turns",
-    "is_multi_turn_input",
     "is_transcript",
+    "ran_to_completion",
     "resolve_expected",
     "resolve_scope_config",
     "select_turns",

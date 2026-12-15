@@ -97,12 +97,19 @@ def test_score_naming(case: dict[str, Any]) -> None:
     default_scope = _SCOPE.validate_python(case["default_scope"]) if "default_scope" in case else None
     config = _resolve_config(case)
     derived_name = derive_score_name(evaluator_name=case["evaluator_name"], default_scope=default_scope, config=config)
-    name = compose_scoped_score_name(
-        evaluator_name=case["evaluator_name"],
-        derived_name=derived_name,
-        score_name=case.get("sub_score") or case["evaluator_name"],
-    )
-    assert name == case["expected_name"]
+
+    def compose() -> str:
+        return compose_scoped_score_name(
+            evaluator_name=case["evaluator_name"],
+            derived_name=derived_name,
+            score_name=case.get("sub_score") or case["evaluator_name"],
+        )
+
+    if "expected_error" in case:
+        with pytest.raises(ValueError, match=case["expected_error"]):
+            compose()
+        return
+    assert compose() == case["expected_name"]
 
 
 @pytest.mark.parametrize("case", _cases(COMBINE))
