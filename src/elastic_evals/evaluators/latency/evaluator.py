@@ -20,7 +20,7 @@ def create_latency_evaluator(
     log: logging.Logger | None = None,
 ) -> Evaluator:
     return kibana_evaluators(
-        [KibanaEvaluatorConfig(name="latency", kind="code")],
+        [KibanaEvaluatorConfig(name="latency", kind="code", default_scope="summed")],
         client=client,
         instrumentation_profile=instrumentation_profile,
         log=log,

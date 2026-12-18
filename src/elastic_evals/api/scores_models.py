@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from elastic_evals.api.evaluators_models import Direction, EvaluatorKind
+from elastic_evals.multi_turn.models import Transcript
 from elastic_evals.types import BuildkiteMetadata
 
 
@@ -86,6 +87,50 @@ class IngestScoreItem(BaseModel):
     evaluator: IngestEvaluator
 
 
+class IngestExampleRef(BaseModel):
+    id: str
+    index: int
+    dataset: Dataset
+
+
+class IngestTurnTask(BaseModel):
+    repetition_index: int
+
+
+class IngestConversationRef(BaseModel):
+    # The example's conversation id.
+    key: str
+
+
+class IngestTurnRef(BaseModel):
+    id: str
+    index: int
+    trace_ids: Annotated[list[str], Field(max_length=50)] | None = None
+
+
+class IngestTurnScore(BaseModel):
+    """One turn's score, written to the turn-scores stream; the example score goes in `scores`."""
+
+    example: IngestExampleRef
+    task: IngestTurnTask
+    conversation: IngestConversationRef
+    turn: IngestTurnRef
+    evaluator: IngestEvaluator
+
+
+class IngestTranscriptTask(BaseModel):
+    repetition_index: int
+    trace_id: str | None = None
+
+
+class IngestTranscript(BaseModel):
+    """A multi-turn transcript, stored once per example and repetition."""
+
+    example: IngestExampleRef
+    task: IngestTranscriptTask
+    transcript: Transcript
+
+
 class IngestScoresRequest(BaseModel):
     experiment_id: str
     experiment_name: str | None = None
@@ -93,6 +138,10 @@ class IngestScoresRequest(BaseModel):
     evaluator_model: Model
     metadata: IngestMetadata
     scores: list[IngestScoreItem]
+    # Per-turn values for drill-down, and transcripts that the scores of transcript runs point to.
+    # Kibana accepts at most MAX_TURN_SCORES_PER_REQUEST and MAX_TRANSCRIPTS_PER_REQUEST per request.
+    turn_scores: list[IngestTurnScore] | None = None
+    transcripts: list[IngestTranscript] | None = None
 
 
 class IngestScoresFailure(BaseModel):
@@ -101,7 +150,15 @@ class IngestScoresFailure(BaseModel):
     reason: str
 
 
+class IngestWriteSummary(BaseModel):
+    ingested: int
+    conflicted: int
+    failed: list[IngestScoresFailure]
+
+
 class IngestScoresResponse(BaseModel):
     ingested: int
     conflicted: int
     failed: list[IngestScoresFailure]
+    turn_scores: IngestWriteSummary | None = None
+    transcripts: IngestWriteSummary | None = None

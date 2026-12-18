@@ -13,7 +13,7 @@ from elastic_evals.api.errors import IngestScoresError
 from elastic_evals.api.headers import build_kibana_headers
 from elastic_evals.api.response import raise_kibana_error
 from elastic_evals.api.retry import retry_kibana_api_call
-from elastic_evals.api.scores_models import IngestScoresRequest, IngestScoresResponse
+from elastic_evals.api.scores_models import IngestScoresFailure, IngestScoresRequest, IngestScoresResponse
 from elastic_evals.utils.logging import log
 
 logger = log.getChild(__name__)
@@ -45,13 +45,20 @@ class KibanaScoresClient:
         if response.status_code in {200, 207}:
             parsed = IngestScoresResponse.model_validate(response.json())
             if response.status_code == 207:
-                for failure in parsed.failed:
-                    logger.warning(
-                        "score ingest item %s failed: status=%s reason=%r",
-                        failure.index,
-                        failure.status,
-                        failure.reason,
-                    )
+                streams: list[tuple[str, list[IngestScoresFailure]]] = [
+                    ("score", parsed.failed),
+                    ("turn score", parsed.turn_scores.failed if parsed.turn_scores else []),
+                    ("transcript", parsed.transcripts.failed if parsed.transcripts else []),
+                ]
+                for stream, failures in streams:
+                    for failure in failures:
+                        logger.warning(
+                            "%s ingest item %s failed: status=%s reason=%r",
+                            stream,
+                            failure.index,
+                            failure.status,
+                            failure.reason,
+                        )
             return parsed
 
         raise_kibana_error(

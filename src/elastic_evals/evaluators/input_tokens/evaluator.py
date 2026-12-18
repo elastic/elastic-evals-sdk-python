@@ -20,7 +20,7 @@ def create_input_tokens_evaluator(
     log: logging.Logger | None = None,
 ) -> Evaluator:
     return kibana_evaluators(
-        [KibanaEvaluatorConfig(name="input_tokens", kind="code")],
+        [KibanaEvaluatorConfig(name="input_tokens", kind="code", default_scope="summed")],
         client=client,
         instrumentation_profile=instrumentation_profile,
         log=log,

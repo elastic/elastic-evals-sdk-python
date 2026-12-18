@@ -4,6 +4,6 @@
 
 """Execution engine for elastic-evals experiments."""
 
-from .client import ElasticEvalsClient
+from .client import CoverageError, ElasticEvalsClient
 
-__all__ = ["ElasticEvalsClient"]
+__all__ = ["CoverageError", "ElasticEvalsClient"]

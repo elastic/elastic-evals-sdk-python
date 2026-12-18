@@ -27,6 +27,7 @@ from .kibana import (
 )
 from .latency import create_latency_evaluator
 from .output_tokens import create_output_tokens_evaluator
+from .scope import ScopedEvaluator, with_scope
 from .tool_calls import create_tool_calls_evaluator
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "EvaluationCriterionStructured",
     "KibanaEvaluatorConfig",
     "KibanaSubScore",
+    "ScopedEvaluator",
     "create_correctness_analysis_evaluator",
     "create_correctness_evaluators",
     "create_criteria_evaluator",
@@ -46,4 +48,5 @@ __all__ = [
     "create_quantitative_groundedness_evaluator",
     "create_tool_calls_evaluator",
     "kibana_evaluators",
+    "with_scope",
 ]

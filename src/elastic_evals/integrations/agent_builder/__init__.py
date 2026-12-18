@@ -4,12 +4,17 @@
 
 """Kibana Agent Builder client, models, and helpers."""
 
-from elastic_evals.integrations.agent_builder.client import AgentBuilderClient
+from elastic_evals.integrations.agent_builder.client import AgentBuilderClient, is_execution_already_exists_error
 from elastic_evals.integrations.agent_builder.constants import (
     AGENT_BUILDER_API_VERSION,
     AGENT_URL,
     AGENTS_URL,
+    CONVERSATION_URL,
+    CONVERSATIONS_URL,
+    CONVERSE_ASYNC_URL,
     CONVERSE_URL,
+    EXECUTION_ABORT_URL,
+    EXECUTION_FOLLOW_URL,
     TOOL_URL,
     TOOLS_URL,
 )
@@ -24,6 +29,10 @@ from elastic_evals.integrations.agent_builder.models import (
     CreateToolRequest,
     EsqlToolConfig,
     EsqlToolParam,
+    ExecutionError,
+    ExecutionMode,
+    ExecutionStream,
+    ExecutionTerminal,
     IndexSearchToolConfig,
     ToolResponse,
     ToolSelection,
@@ -40,13 +49,22 @@ __all__ = [
     "AgentBuilderError",
     "AgentConfiguration",
     "AgentResponse",
+    "CONVERSATION_URL",
+    "CONVERSATIONS_URL",
+    "CONVERSE_ASYNC_URL",
     "CONVERSE_URL",
     "ConverseResponse",
     "ConverseStep",
     "CreateAgentRequest",
     "CreateToolRequest",
+    "EXECUTION_ABORT_URL",
+    "EXECUTION_FOLLOW_URL",
     "EsqlToolConfig",
     "EsqlToolParam",
+    "ExecutionError",
+    "ExecutionMode",
+    "ExecutionStream",
+    "ExecutionTerminal",
     "IndexSearchToolConfig",
     "ToolResponse",
     "ToolSelection",
@@ -56,4 +74,5 @@ __all__ = [
     "TOOL_URL",
     "TOOLS_URL",
     "build_agent_builder_headers",
+    "is_execution_already_exists_error",
 ]

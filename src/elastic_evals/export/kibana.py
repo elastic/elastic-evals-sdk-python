@@ -10,7 +10,8 @@ from typing import Any
 
 from elastic_evals.api.scores_client import KibanaScoresClient
 from elastic_evals.api.scores_models import Ci, Environment, Model, RunMetadata
-from elastic_evals.export.documents import build_ingest_scores_request
+from elastic_evals.export.documents import build_ingest_scores_request, split_ingest_request
+from elastic_evals.multi_turn.rules import to_transcript
 from elastic_evals.types import ExampleResult, RunContext
 
 UNKNOWN_MODEL_ID = "unknown"
@@ -29,7 +30,7 @@ class KibanaScoreStore:
         self._client = client
 
     async def write(self, result: ExampleResult) -> None:
-        if not result.evaluation_runs:
+        if not result.evaluation_runs and to_transcript(result.task_run.output) is None:
             return
         context = result.context
         request = build_ingest_scores_request(
@@ -54,7 +55,8 @@ class KibanaScoreStore:
             task_run=result.task_run,
             evaluation_runs=result.evaluation_runs,
         )
-        await self._client.ingest_scores(request)
+        for part in split_ingest_request(request):
+            await self._client.ingest_scores(part)
 
 
 def _task_model(context: RunContext) -> Model:

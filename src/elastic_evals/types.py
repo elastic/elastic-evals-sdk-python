@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, TypeVar
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from elastic_evals.multi_turn.models import EvaluatorScopeConfig, RunKey, Transcript
 
 TInput = TypeVar("TInput", bound=dict[str, Any])
 TExpected = TypeVar("TExpected")
@@ -83,8 +86,43 @@ class EvaluatorParams(Generic[TInput, TExpected, TMetadata, TTaskOutput]):
     _evaluation_scope: object = field(default_factory=_EvaluationScope, compare=False, repr=False)
 
 
+class TurnEvaluationResult(BaseModel):
+    """One turn's result of an evaluator graded per turn or summed over turns."""
+
+    conversation_id: str
+    turn_id: str
+    turn_index: int
+    trace_ids: list[str]
+    result: EvaluationResult
+
+
+@dataclass(frozen=True)
+class TranscriptEvaluatorParams(Generic[TInput, TExpected, TMetadata]):
+    """What an evaluator that grades a whole transcript in one call receives."""
+
+    input: TInput
+    transcript: Transcript
+    # The example's expected output as the dataset has it.
+    expected: TExpected | None
+    metadata: TMetadata
+    scope: EvaluatorScopeConfig
+    _evaluation_scope: object = field(default_factory=_EvaluationScope, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class TranscriptEvaluation:
+    result: EvaluationResult
+    turn_results: list[TurnEvaluationResult] | None = None
+
+
 class Evaluator(Protocol, Generic[TInput, TExpected, TMetadata, TTaskOutput]):
-    """An evaluator may also set `direction: Direction | None`; it is read when present."""
+    """An evaluator may also set `direction: Direction | None`; it is read when present.
+
+    For multi-turn transcripts it may also set `default_scope: EvaluatorScope` (what it grades
+    by default, `final_turn` when absent), `scope: EvaluatorScopeConfig` (an override set by
+    `with_scope`), and `evaluate_transcript(params: TranscriptEvaluatorParams) ->
+    TranscriptEvaluation` to grade the whole transcript in one call and apply the scope itself.
+    """
 
     name: str
     kind: EvaluatorKind
@@ -114,6 +152,18 @@ class EvaluationRun(BaseModel):
     example_id: str | None = None
     kind: EvaluatorKind | None = None
     direction: Direction | None = None
+    # The individual turn results combined into `result`, for evaluators graded per turn or summed.
+    turn_results: list[TurnEvaluationResult] | None = None
+
+
+@dataclass(frozen=True)
+class ExperimentTaskContext:
+    """Where a task run sits in the experiment; passed to tasks that accept a second argument."""
+
+    example_index: int
+    repetition: int
+    # Identifies this run, so suites can isolate the state concurrent runs write.
+    run_key: RunKey
 
 
 class RanExperiment(BaseModel):
@@ -195,9 +245,13 @@ __all__ = [
     "Example",
     "ExampleResult",
     "ExampleWithId",
+    "ExperimentTaskContext",
     "RanExperiment",
     "RunContext",
     "RunData",
     "ScoreStore",
     "TaskOutput",
+    "TranscriptEvaluation",
+    "TranscriptEvaluatorParams",
+    "TurnEvaluationResult",
 ]

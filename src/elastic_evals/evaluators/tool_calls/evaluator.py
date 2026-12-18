@@ -20,7 +20,7 @@ def create_tool_calls_evaluator(
     log: logging.Logger | None = None,
 ) -> Evaluator:
     return kibana_evaluators(
-        [KibanaEvaluatorConfig(name="tool_calls", kind="code")],
+        [KibanaEvaluatorConfig(name="tool_calls", kind="code", default_scope="summed")],
         client=client,
         instrumentation_profile=instrumentation_profile,
         log=log,
