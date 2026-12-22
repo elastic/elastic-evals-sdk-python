@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from elastic_evals.evaluators.base import SimpleEvaluator
 from elastic_evals.types import (
@@ -14,12 +16,19 @@ from elastic_evals.types import (
     EvaluationDataset,
     EvaluationResult,
     EvaluatorParams,
+    Example,
     ExampleResult,
     ExampleWithId,
     RunContext,
     RunData,
     ScoreStore,
 )
+
+
+@pytest.mark.parametrize("output", ["4", ["4"]])
+def test_example_rejects_non_dict_output(output: Any) -> None:
+    with pytest.raises(ValidationError, match="output"):
+        Example(input={}, output=output)
 
 
 def _context() -> RunContext:
