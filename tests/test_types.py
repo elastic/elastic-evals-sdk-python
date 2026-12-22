@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -25,7 +26,7 @@ from elastic_evals.types import (
 
 
 @pytest.mark.parametrize("output", ["4", ["4"]])
-def test_example_rejects_non_dict_output(output: object) -> None:
+def test_example_rejects_non_dict_output(output: Any) -> None:
     with pytest.raises(ValidationError, match="output"):
         Example(input={}, output=output)
 
